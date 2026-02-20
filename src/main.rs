@@ -14,7 +14,7 @@ mod sprite;
 mod weatherapi;
 
 use chrono::Timelike;
-use sky::{CelestialBody, SkyState, SkyWidget, parse_hour_fraction};
+use sky::{CelestialBody, RainState, SkyState, SkyWidget, parse_hour_fraction};
 use sprite::Sprite;
 use weatherapi::WeatherResponse;
 
@@ -25,10 +25,12 @@ struct App {
     moon_phase: f64,
     sun_sprite: Sprite,
     moon_sprite: Sprite,
-    /// User-applied offset from "now" in hours. 0 = live time.
     hour_offset: f64,
-    /// User-applied offset from today in days. 0 = today.
     day_offset: i32,
+    /// Persistent rain state — lives across frames, updated each tick.
+    rain: Option<RainState>,
+    /// Track the last condition so we know when to rebuild rain config.
+    last_condition: String,
 }
 
 impl App {
@@ -44,10 +46,11 @@ impl App {
             moon_sprite,
             hour_offset: 0.0,
             day_offset: 0,
+            rain: None,
+            last_condition: String::new(),
         }
     }
 
-    /// Sync the viewed time from real clock + user offset.
     fn sync_time(&mut self) {
         let now = chrono::Local::now();
         let live_hour = now.hour() as f64 + now.minute() as f64 / 60.0;
@@ -55,7 +58,6 @@ impl App {
         let mut total_hours = live_hour + self.hour_offset;
         let mut day = self.day_offset;
 
-        // Wrap hours into days
         while total_hours >= 24.0 {
             total_hours -= 24.0;
             day += 1;
@@ -65,7 +67,6 @@ impl App {
             day -= 1;
         }
 
-        // Clamp to available data range
         let max_days = self.max_days() as i32;
         day = day.clamp(0, max_days - 1);
 
@@ -73,12 +74,10 @@ impl App {
         self.current_hour = total_hours.clamp(0.0, 23.99);
     }
 
-    /// Returns true if the user is viewing live (no offset applied).
     fn is_live(&self) -> bool {
         self.hour_offset == 0.0 && self.day_offset == 0
     }
 
-    /// Reset to live time.
     fn reset_to_live(&mut self) {
         self.hour_offset = 0.0;
         self.day_offset = 0;
@@ -113,6 +112,7 @@ impl App {
             self.weather.hourly.time[i].clone(),
         )
     }
+
     fn max_days(&self) -> usize {
         self.weather.daily.time.len()
     }
@@ -120,22 +120,44 @@ impl App {
     fn next_hour(&mut self) {
         self.hour_offset += 1.0;
     }
-
     fn prev_hour(&mut self) {
         self.hour_offset -= 1.0;
     }
-
     fn next_day(&mut self) {
         self.day_offset += 1;
     }
-
     fn prev_day(&mut self) {
         self.day_offset -= 1;
+    }
+
+    /// Sync rain state with the current weather condition.
+    /// Rebuilds rain config when the condition changes; ticks existing rain otherwise.
+    fn update_rain(&mut self, sky_area_width: u16, sky_area_height: u16) {
+        let hour_idx = (self.current_hour as usize).min(23);
+        let abs_i = self.day_index * 24 + hour_idx;
+        let condition = weather_code_to_string(self.weather.hourly.weather_code[abs_i]);
+
+        // Condition changed — reconfigure rain
+        if condition != self.last_condition {
+            self.last_condition = condition.clone();
+            self.rain = RainState::from_condition(&condition);
+            if let Some(ref mut rain) = self.rain {
+                rain.resize(sky_area_width, sky_area_height);
+            }
+        }
+
+        // Tick rain simulation
+        if let Some(ref mut rain) = self.rain {
+            // Ensure dimensions stay in sync (handles terminal resize)
+            if rain.width != sky_area_width || rain.height != sky_area_height {
+                rain.resize(sky_area_width, sky_area_height);
+            }
+            rain.update(1.0);
+        }
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Pure ASCII sprites — no asset files needed!
     let sun_sprite = sprite::sun_sprite();
     let moon_sprite = sprite::moon_sprite();
 
@@ -160,16 +182,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<(), Box<dyn std::error::Error>> {
-    const REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+    // ~100ms per frame = 10 FPS — smooth enough for rain animation
+    const TICK: std::time::Duration = std::time::Duration::from_millis(30);
 
     loop {
-        // Recompute viewed time from real clock + user offset
         app.sync_time();
+
+        // We need the sky area dimensions for rain. Peek at the layout.
+        let frame_area = terminal.get_frame().area();
+        let chunks =
+            Layout::vertical([Constraint::Min(10), Constraint::Length(4)]).split(frame_area);
+        let sky_block = Block::new().borders(Borders::ALL);
+        let sky_inner = sky_block.inner(chunks[0]);
+
+        // Tick rain with the current sky area size
+        app.update_rain(sky_inner.width, sky_inner.height);
 
         terminal.draw(|frame| draw_ui(frame, &app))?;
 
-        // Wait for a key press; if none, loop and redraw
-        if event::poll(REFRESH)?
+        if event::poll(TICK)?
             && let Event::Key(key) = event::read()?
         {
             if key.kind != KeyEventKind::Press {
@@ -181,7 +212,6 @@ fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<(), Box<dyn s
                 KeyCode::Left | KeyCode::Char('h') => app.prev_hour(),
                 KeyCode::Up | KeyCode::Char('k') => app.prev_day(),
                 KeyCode::Down | KeyCode::Char('j') => app.next_day(),
-                // Press 'n' to snap back to live/now
                 KeyCode::Char('n') => app.reset_to_live(),
                 _ => {}
             }
@@ -205,6 +235,7 @@ fn draw_ui(frame: &mut Frame, app: &App) {
             state: &sky_state,
             sun_sprite: &app.sun_sprite,
             moon_sprite: &app.moon_sprite,
+            rain: app.rain.as_ref(),
         },
         inner,
     );
