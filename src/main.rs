@@ -135,19 +135,9 @@ impl App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let asset_dir = find_assets_dir()?;
-    let sun_path = asset_dir.join("sun.png");
-    let moon_path = asset_dir.join("moon.png");
-
-    // Let sprites render at full resolution — a 100x100 image becomes
-    // 100 columns × 50 terminal rows via half-block encoding.
-    // The arc positioning will keep them in bounds.
-    let max_sprite_w: u16 = 13;
-    let max_sprite_h: u16 = 26;
-    let sun_sprite = Sprite::load(&sun_path, max_sprite_w, max_sprite_h)
-        .unwrap_or_else(|e| panic!("Failed to load {}: {e}", sun_path.display()));
-    let moon_sprite = Sprite::load(&moon_path, max_sprite_w, max_sprite_h)
-        .unwrap_or_else(|e| panic!("Failed to load {}: {e}", moon_path.display()));
+    // Pure ASCII sprites — no asset files needed!
+    let sun_sprite = sprite::sun_sprite();
+    let moon_sprite = sprite::moon_sprite();
 
     let rt = tokio::runtime::Runtime::new()?;
     let weather = rt.block_on(async {
@@ -167,30 +157,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = run_app(&mut terminal, App::new(weather, sun_sprite, moon_sprite));
     ratatui::restore();
     result
-}
-
-fn find_assets_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let candidates = [
-        std::path::PathBuf::from("assets"),
-        std::path::PathBuf::from("./assets"),
-        std::env::current_exe()?
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("assets"),
-    ];
-    for p in &candidates {
-        if p.is_dir() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "Could not find assets/ directory. Looked in: {:?}",
-        candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-    )
-    .into())
 }
 
 fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<(), Box<dyn std::error::Error>> {

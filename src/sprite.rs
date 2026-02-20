@@ -1,100 +1,120 @@
 // src/sprite.rs
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Style},
 };
-use std::path::Path;
+
+/// A sprite made of ASCII characters with optional per-cell foreground color.
 pub struct Sprite {
-    pixels: Vec<Vec<[u8; 4]>>,
+    /// Each entry is (char, fg_color). Rows may differ in length.
+    lines: Vec<Vec<(char, Color)>>,
     pub width: u16,
     pub height: u16,
 }
+
 impl Sprite {
-    /// Load a PNG and fit to max_w columns × max_h terminal rows.
-    /// Uses nearest-neighbor to preserve pixel art.
-    pub fn load<P: AsRef<Path>>(
-        path: P,
-        max_w: u16,
-        max_h: u16,
-    ) -> Result<Self, image::ImageError> {
-        let img = image::open(path)?;
-        let resized = fit_image(&img, max_w as u32, max_h as u32 * 2);
-        let (pw, ph) = resized.dimensions();
-        let mut pixels: Vec<Vec<[u8; 4]>> = Vec::with_capacity(ph as usize);
-        for y in 0..ph {
-            let mut row = Vec::with_capacity(pw as usize);
-            for x in 0..pw {
-                let p = resized.get_pixel(x, y);
-                row.push([p[0], p[1], p[2], p[3]]);
-            }
-            pixels.push(row);
+    /// Build a sprite from lines of text and a single foreground color.
+    /// Spaces are treated as transparent.
+    pub fn from_art(art: &str, color: Color) -> Self {
+        let lines: Vec<Vec<(char, Color)>> = art
+            .lines()
+            .map(|line| line.chars().map(|ch| (ch, color)).collect())
+            .collect();
+        let width = lines.iter().map(|r| r.len()).max().unwrap_or(0) as u16;
+        let height = lines.len() as u16;
+        Sprite {
+            lines,
+            width,
+            height,
         }
-        if pixels.len() % 2 != 0 {
-            pixels.push(vec![[0, 0, 0, 0]; pw as usize]);
-        }
-        Ok(Sprite {
-            width: pw as u16,
-            height: (pixels.len() / 2) as u16,
-            pixels,
-        })
     }
+
+    /// Build a sprite from lines where each cell can have its own color.
+    /// A callback `color_fn(ch, col, row)` decides the color per character.
+    pub fn from_art_colored<F>(art: &str, color_fn: F) -> Self
+    where
+        F: Fn(char, usize, usize) -> Color,
+    {
+        let lines: Vec<Vec<(char, Color)>> = art
+            .lines()
+            .enumerate()
+            .map(|(row, line)| {
+                line.chars()
+                    .enumerate()
+                    .map(|(col, ch)| (ch, color_fn(ch, col, row)))
+                    .collect()
+            })
+            .collect();
+        let width = lines.iter().map(|r| r.len()).max().unwrap_or(0) as u16;
+        let height = lines.len() as u16;
+        Sprite {
+            lines,
+            width,
+            height,
+        }
+    }
+
+    /// Render the sprite into the buffer at absolute position (x, y),
+    /// clipped to `area`. Spaces are transparent (skipped).
     pub fn render(&self, x: u16, y: u16, area: Rect, buf: &mut Buffer) {
-        for cy in 0..self.height {
-            let top_row = (cy as usize) * 2;
-            let bot_row = top_row + 1;
-            for cx in 0..self.width {
-                let bx = x + cx;
-                let by = y + cy;
-                if bx < area.x
-                    || bx >= area.x + area.width
-                    || by < area.y
-                    || by >= area.y + area.height
-                {
+        for (row_i, row) in self.lines.iter().enumerate() {
+            let by = y + row_i as u16;
+            if by < area.y || by >= area.y + area.height {
+                continue;
+            }
+            for (col_i, &(ch, fg)) in row.iter().enumerate() {
+                let bx = x + col_i as u16;
+                if bx < area.x || bx >= area.x + area.width {
                     continue;
                 }
-                let top = &self.pixels[top_row][cx as usize];
-                let bot = if bot_row < self.pixels.len() {
-                    &self.pixels[bot_row][cx as usize]
-                } else {
-                    &[0, 0, 0, 0]
-                };
-                let top_vis = top[3] >= 128;
-                let bot_vis = bot[3] >= 128;
-                if !top_vis && !bot_vis {
-                    continue;
+                if ch == ' ' {
+                    continue; // transparent
                 }
                 if let Some(cell) = buf.cell_mut((bx, by)) {
-                    if top_vis && bot_vis {
-                        cell.set_char('▀');
-                        cell.set_style(
-                            Style::default()
-                                .fg(Color::Rgb(top[0], top[1], top[2]))
-                                .bg(Color::Rgb(bot[0], bot[1], bot[2])),
-                        );
-                    } else if top_vis {
-                        cell.set_char('▀');
-                        cell.set_style(Style::default().fg(Color::Rgb(top[0], top[1], top[2])));
-                    } else {
-                        cell.set_char('▄');
-                        cell.set_style(Style::default().fg(Color::Rgb(bot[0], bot[1], bot[2])));
-                    }
+                    cell.set_char(ch);
+                    cell.set_style(Style::default().fg(fg));
                 }
             }
         }
     }
 }
-fn fit_image(img: &DynamicImage, max_w: u32, max_h: u32) -> DynamicImage {
-    let (ow, oh) = img.dimensions();
-    let scale = (max_w as f64 / ow as f64)
-        .min(max_h as f64 / oh as f64)
-        .min(1.0); // never upscale
-    if scale >= 1.0 {
-        return img.clone(); // already fits, no resize needed
-    }
-    let nw = ((ow as f64 * scale) as u32).max(1);
-    let nh = ((oh as f64 * scale) as u32).max(1);
-    img.resize_exact(nw, nh, FilterType::Nearest)
+
+// ── Built-in sun & moon art ──────────────────────────────────────────
+
+pub fn sun_sprite() -> Sprite {
+    let art = r#"
+       \ | /
+     '-.---.-'
+    -- (   ) --
+     .-'---'-.
+       / | \"#
+        .trim_matches('\n');
+
+    Sprite::from_art_colored(art, |ch, _col, _row| match ch {
+        '\\' | '/' | '-' | '|' => Color::Rgb(255, 200, 50), // rays & outline
+        '.' | '\'' | ',' | '~' => Color::Rgb(255, 220, 100), // face details
+        'o' => Color::Rgb(255, 160, 20),                    // eyes
+        _ => Color::Rgb(255, 200, 50),                      // default golden
+    })
+}
+
+pub fn moon_sprite() -> Sprite {
+    let art = r#"
+       _..._      
+     .'~o~~~`.
+    :~~~~~o~~~:
+    :~~o~~~~.~:
+    `.~~~~~o~.'
+      `-...-'
+"#
+    .trim_matches('\n');
+
+    Sprite::from_art_colored(art, |ch, _col, _row| match ch {
+        '@' => Color::Rgb(200, 200, 170),              // crater
+        '.' | '\'' | '-' => Color::Rgb(220, 220, 190), // outline details
+        '_' | '`' => Color::Rgb(200, 200, 180),        // edges
+        _ => Color::Rgb(230, 230, 200),                // default pale
+    })
 }
 
